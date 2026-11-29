@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import cast
 
+from closeyourit.budget import cap_text
 from closeyourit.configuration import Configuration
 from closeyourit.models import FrozenJsonValue, freeze_json, thaw_json
 from closeyourit.scrubber import Scrubber
@@ -166,7 +167,8 @@ class Scope:
     ) -> Mapping[str, FrozenJsonValue]:
         thawed = cast(dict[str, object], thaw_json(value))
         if isinstance(thawed.get("message"), str):
-            thawed["message"] = scrubber.scrub_message(cast(str, thawed["message"]))
+            # Also covers breadcrumbs added to the scope directly, without the client.
+            thawed["message"] = scrubber.scrub_message(cap_text(cast(str, thawed["message"])))
         return _freeze_mapping(cast(Mapping[str, object], scrubber.scrub(thawed)))
 
 

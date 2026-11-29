@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from typing import Literal, Protocol, TypeVar, runtime_checkable
 
 from closeyourit._diagnostics import logger, warn_dropped
+from closeyourit.budget import cap_text
 from closeyourit.configuration import Configuration
 from closeyourit.events import EventBuilder
 from closeyourit.models import EventPayload
@@ -133,7 +134,9 @@ class Client:
                 "level": level,
             }
             if message is not None:
-                breadcrumb["message"] = message
+                # Cut once when collected, like messages and logs: the scope scrubs every
+                # breadcrumb again on every event.
+                breadcrumb["message"] = cap_text(message)
             if category is not None:
                 breadcrumb["category"] = category
             if data:

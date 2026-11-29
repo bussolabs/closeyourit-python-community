@@ -57,8 +57,11 @@ _URL_KEYS = frozenset({"url", "uri", "href", "location", "referer", "referrer"})
 _AUTH_SCHEMES = "bearer|basic|digest|token|apikey"
 # A sensitive key's value can start with the scheme: without consuming it here, `[^\s&#]+`
 # stops at `Bearer` and leaves the credential that follows it in the message.
+# The key starts only where a run of key characters starts: a match from inside the run is always
+# also found from its first character, so the result is the same, but a long run without `=` or `:`
+# is tried once instead of once per character, which made the cost quadratic (CYPY-18).
 _ASSIGNMENT = re.compile(
-    rf"([\w.\-]+)\s*[=:]\s*(?:(?:{_AUTH_SCHEMES})[ \t]+)?([^\s&#]+)",
+    rf"(?<![\w.\-])([\w.\-]+)\s*[=:]\s*(?:(?:{_AUTH_SCHEMES})[ \t]+)?([^\s&#]+)",
     re.IGNORECASE,
 )
 # Scheme quoted without a sensitive key in front. The space is `[ \t]` and not `\s`: in a multiline

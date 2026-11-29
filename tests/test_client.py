@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TypeVar, cast
@@ -9,7 +10,9 @@ from typing import TypeVar, cast
 import pytest
 
 from closeyourit import Client, Configuration, Transport, current_scope
+from closeyourit.budget import ELLIPSIS, MAX_TEXT_CHARS, cap_text
 from closeyourit.client import Channel
+from closeyourit.scope import _SCOPE_STATE
 
 T = TypeVar("T")
 
@@ -112,6 +115,42 @@ def test_breadcrumbs_keep_zero_one_and_last_n_items_and_scrub_data() -> None:
     values = payload["breadcrumbs"]["values"]  # type: ignore[index]
     assert [item["message"] for item in values] == ["second", "third"]
     assert values[0]["data"] == {"token": "[FILTERED]"}
+
+
+def test_a_huge_breadcrumb_message_is_capped_when_collected_and_never_slows_an_error() -> None:
+    """A note of millions of characters is cut once, then every event stays fast (CYPY-18)."""
+    instance, sink = client()
+    huge = "password=hunter2 " + "a1B2c3D4e5" * 300_000
+
+    instance.add_breadcrumb(message=huge)
+    stored = _SCOPE_STATE.get().breadcrumbs[0]["message"]
+    started = time.perf_counter()
+    instance.capture_exception(RuntimeError("boom"))
+    instance.capture_exception(RuntimeError("boom again"))
+    elapsed = time.perf_counter() - started
+
+    assert stored == cap_text(huge)
+    assert len(sink.items) == 2
+    for _channel, payload in sink.items:
+        message = payload["breadcrumbs"]["values"][0]["message"]  # type: ignore[index]
+        assert message.startswith("password=[FILTERED] a1B2c3D4e5")
+        assert message.endswith(ELLIPSIS)
+        assert len(message) <= MAX_TEXT_CHARS + len("[FILTERED]")
+    assert elapsed < 1.0
+
+
+def test_a_breadcrumb_added_to_the_scope_directly_is_capped_before_scrubbing() -> None:
+    huge = "token=hidden " + "x." * 1_500_000
+
+    current_scope().add_breadcrumb({"message": huge}, max_breadcrumbs=1)
+    started = time.perf_counter()
+    data = current_scope().snapshot().to_event_data()
+    elapsed = time.perf_counter() - started
+
+    message = data["breadcrumbs"]["values"][0]["message"]  # type: ignore[index]
+    assert message.startswith("token=[FILTERED] x.x.")
+    assert message.endswith(ELLIPSIS)
+    assert elapsed < 1.0
 
 
 def test_disabled_or_zero_capacity_breadcrumbs_are_noops() -> None:

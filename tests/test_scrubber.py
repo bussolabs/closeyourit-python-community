@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import random
 import re
+import time
 
 import pytest
 
+from closeyourit import scrubber as scrubber_module
+from closeyourit.budget import MAX_TEXT_CHARS
 from closeyourit.scrubber import FILTERED, Scrubber
 
 
@@ -251,3 +255,99 @@ def test_scrubber_redacts_lowercase_credentials_after_a_scheme(credential: str) 
 def test_scrubber_leaves_prose_untouched_when_it_carries_final_punctuation() -> None:
     """Trailing punctuation must not turn a sentence word into a credential."""
     assert Scrubber().scrub_message("Basic authentication.") == "Basic authentication."
+
+
+# CYPY-18 — the assignment rule tried a key from every character of a run without `=` or `:`, so a
+# long code, hash or base64 block cost quadratic time while the application waited. The rule now
+# starts a key only where a run of key characters starts. Below, the rule as it was is the oracle.
+_LEGACY_ASSIGNMENT = re.compile(
+    rf"([\w.\-]+)\s*[=:]\s*(?:(?:{scrubber_module._AUTH_SCHEMES})[ \t]+)?([^\s&#]+)",
+    re.IGNORECASE,
+)
+_CUSTOM_FILTERS = ("customer.reference", "x-tenant-key", re.compile(r"^private[._-]"))
+_PIECES = (
+    *"aZ09.-=:",
+    " ",
+    "\t",
+    "\n",
+    "&",
+    "#",
+    "Bearer",
+    "basic",
+    "TOKEN",
+    "apikey",
+    "digest",
+    "password",
+    "api-key",
+    "my.secret",
+    "customer.reference",
+    "x-tenant-key",
+    "private.note",
+    "private-id",
+    "public",
+    "caffè",
+    EXAMPLE_CREDENTIAL,
+)
+
+
+def _legacy_scrub_message(scrubber: Scrubber, message: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    with monkeypatch.context() as patch:
+        patch.setattr(scrubber_module, "_ASSIGNMENT", _LEGACY_ASSIGNMENT)
+        return scrubber.scrub_message(message)
+
+
+@pytest.mark.parametrize("filters", [(), _CUSTOM_FILTERS], ids=["default", "custom"])
+def test_scrub_message_matches_the_legacy_rule_on_random_messages(
+    filters: tuple[str | re.Pattern[str], ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same output as before, character for character, on thousands of mixed messages."""
+    scrubber = Scrubber(filter_parameters=filters)
+    generator = random.Random(18)
+
+    for _ in range(4_000):
+        message = "".join(generator.choices(_PIECES, k=generator.randint(0, 40)))
+        assert scrubber.scrub_message(message) == _legacy_scrub_message(
+            scrubber, message, monkeypatch
+        ), message
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("customer.reference=4242 ok", f"customer.reference={FILTERED} ok"),
+        ("x-tenant-key: abc-123 ok", f"x-tenant-key={FILTERED} ok"),
+        ("X-Tenant-Key=Bearer abc ok", f"X-Tenant-Key={FILTERED} ok"),
+        ("private.note=hidden&view=1", f"private.note={FILTERED}&view=1"),
+        ("note.private_x=kept", "note.private_x=kept"),
+        ("id-x-tenant-key=abc", f"id-x-tenant-key={FILTERED}"),
+        ("..x-tenant-key=abc", f"..x-tenant-key={FILTERED}"),
+        ("public.value=kept", "public.value=kept"),
+    ],
+)
+def test_scrub_message_redacts_custom_keys_with_dots_and_hyphens(
+    message: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keys declared by the application, with `.` and `-`, stay hidden exactly as before."""
+    scrubber = Scrubber(filter_parameters=_CUSTOM_FILTERS)
+
+    assert scrubber.scrub_message(message) == expected
+    assert _legacy_scrub_message(scrubber, message, monkeypatch) == expected
+
+
+@pytest.mark.parametrize("length", [10_000, 100_000, 500_000, MAX_TEXT_CHARS])
+@pytest.mark.parametrize(
+    "unit",
+    ["a", "7", "a1B2", "a.b-c", "x.", "-9", "abc.....-"],
+    ids=["letters", "digits", "alnum", "dotted", "dots", "hyphens", "mixed"],
+)
+def test_scrub_message_runs_without_spaces_in_linear_time(length: int, unit: str) -> None:
+    """A run without separators up to the text cap is scrubbed well within half a second."""
+    run = (unit * (length // len(unit) + 1))[:length]
+    scrubber = Scrubber(filter_parameters=_CUSTOM_FILTERS)
+
+    started = time.perf_counter()
+    result = scrubber.scrub_message(f"password={EXAMPLE_CREDENTIAL} {run}")
+    elapsed = time.perf_counter() - started
+
+    assert result == f"password={FILTERED} {run}"
+    assert elapsed < 0.5

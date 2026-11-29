@@ -4,6 +4,13 @@ Tutte le modifiche rilevanti dello SDK saranno documentate in questo file.
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-11-29
+
+### Fixed
+
+- **Filtro dati sensibili rapido anche su testi senza spazi.** Una sequenza lunga di lettere, cifre, punti o trattini, come un codice, un hash o un blocco base64, non rallenta più la segnalazione di messaggi, log ed errori. I dati nascosti restano gli stessi di prima, compresi i nomi aggiuntivi in `filter_parameters`. (CYPY-18)
+- **Breadcrumb enormi accorciate.** Il testo di una breadcrumb oltre 524.288 caratteri viene accorciato con i puntini quando è registrato, invece di essere filtrato per intero a ogni evento. (CYPY-18)
+
 ## [0.4.8] - 2026-11-20
 
 ### Fixed

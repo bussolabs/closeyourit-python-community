@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import cast
 
@@ -94,6 +95,22 @@ def test_logging_handler_applies_min_level_and_scrubs_extra_attributes() -> None
     assert payload["level"] == "warning"
     assert payload["logger"] == "payments"
     assert payload["attributes"] == {"order_id": 7, "api_token": "[FILTERED]"}
+
+
+def test_logging_handler_returns_at_once_on_a_long_run_without_spaces() -> None:
+    """A warning quoting a 10,000-character code no longer holds the application (CYPY-18)."""
+    sink = RecordingSink()
+    client = Client(valid_configuration(), sink=sink)
+    logger = isolated_logger("long-code")
+    logger.addHandler(CloseYourItHandler(client, level=logging.WARNING))
+    code = ("a1B2.c3-" * 1_250)[:10_000]
+
+    started = time.perf_counter()
+    logger.warning("unexpected reference %s token=%s", code, "hidden")
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 0.1
+    assert sink.items[0][1]["message"] == f"unexpected reference {code} token=[FILTERED]"
 
 
 def test_logging_handler_excludes_the_internal_logger_namespace() -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -124,9 +125,9 @@ def test_unknown_log_level_falls_back_to_info() -> None:
     assert builder().log("hello", level="custom")["level"] == "info"
 
 
-# Long texts below are made of short words: a single run of millions of word characters makes the
-# scrubber itself quadratic, a known limit tracked apart from the byte budget.
 PROSE = "lorem ipsum dolor "
+# A single run of millions of word characters, the shape of a dumped hash or base64 block.
+BLOCK = "a1B2c3D4e5"
 
 
 def test_huge_texts_are_capped_before_scrubbing_in_messages_logs_and_errors() -> None:
@@ -144,6 +145,28 @@ def test_huge_texts_are_capped_before_scrubbing_in_messages_logs_and_errors() ->
         assert len(text) <= MAX_TEXT_CHARS + len("[FILTERED]")
         assert text.startswith("password=[FILTERED] lorem ipsum")
         assert text.endswith(ELLIPSIS)
+
+
+def test_huge_runs_without_spaces_are_capped_and_scrubbed_quickly() -> None:
+    """Messages, logs and errors made of one huge block cost negligible time (CYPY-18)."""
+    huge = "token=hidden " + BLOCK * (3_000_000 // len(BLOCK))
+    event_builder = builder()
+
+    started = time.perf_counter()
+    message = event_builder.message(huge)["message"]["formatted"]  # type: ignore[index]
+    log = event_builder.log(huge)["message"]
+    error = event_builder.exception(RuntimeError(huge))["exception"]
+    elapsed = time.perf_counter() - started
+
+    value = error["values"][-1]["value"]  # type: ignore[index]
+    assert error["values"][-1]["type"] == "RuntimeError"  # type: ignore[index]
+    for text in (message, log, value):
+        assert isinstance(text, str)
+        assert len(text) <= MAX_TEXT_CHARS + len("[FILTERED]")
+        assert text.startswith("token=[FILTERED] a1B2c3D4e5")
+        assert text.endswith(ELLIPSIS)
+    # Three texts, each cut at the cap: the quadratic rule took minutes on one of them.
+    assert elapsed < 1.5
 
 
 def test_a_long_text_that_fits_the_budget_is_kept_whole() -> None:
