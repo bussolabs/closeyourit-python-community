@@ -4,6 +4,12 @@ Tutte le modifiche rilevanti dello SDK saranno documentate in questo file.
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-11-29
+
+### Fixed
+
+- **Dati strutturati fra virgolette nascosti anche nel testo.** In messaggi, log ed errori il valore sotto un nome sensibile fra virgolette, come `{"password": "hunter2"}`, anche citato o scritto con codici `\u`, diventa `"[FILTERED]"`. Un valore che non si chiude viene nascosto fino alla fine del testo. I nomi fra apici singoli non sono riconosciuti. (CYPY-24)
+
 ## [0.4.9] - 2026-11-29
 
 ### Fixed

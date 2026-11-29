@@ -94,6 +94,26 @@ _PROSE_AFTER_SCHEME = frozenset(
 _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 _MIN_OPAQUE_LENGTH = 8
 
+# Structured data quoted in the message (a request body copied into an error): `"password": …`,
+# the backend's form 3 (CYPY-24). Only the key is recognized here; the value is read by
+# `_quoted_value_end`, because it can be a nested block or a list that a regex cannot close. The
+# backslashes before the closing quote are the same data quoted inside another text
+# (`{\"password\":…}`): the opening quote must have as many, checked after the match. The
+# backend's leading `(\\*)` would re-read a run of backslashes from every position in it, which is
+# quadratic on a message made of backslashes. The name may contain Unicode escapes. Inside a
+# candidate the only quotes are its own two, and the closing one is followed by `:`, so no key
+# starts inside another candidate: one pass of `finditer` finds the same keys as the backend.
+# ASCII `\w` and `\s`, as in the backend's Ruby regex: a name with other letters is not a key.
+_QUOTED_KEY = re.compile(r'"((?:[\w.\-]|\\+u[0-9a-fA-F]{4})+)(\\*)"(\s*:\s*)', re.ASCII)
+_UNICODE_ESCAPES = re.compile(r"(?:\\+u[0-9a-fA-F]{4})+")
+_UNICODE_ESCAPE = re.compile(r"u([0-9a-fA-F]{4})")
+# How far the reading of a quoted value goes, in characters (64 KiB in bytes on the backend): past
+# it the value is considered open and redacted to the end of the text, which keeps the cost linear.
+_QUOTED_VALUE_SCAN_MAX = 64 * 1024
+# What the reading of a value stops on: a run of backslashes, a quote, a bracket of block or list.
+_QUOTED_VALUE_TOKEN = re.compile(r'\\+|["{}\[\]]')
+_BLOCK_DEPTH = {"{": 1, "[": 1, "}": -1, "]": -1}
+
 
 def _is_prose(value: str) -> bool:
     """Recognizes the sentence word that follows the scheme, trailing punctuation excluded."""
@@ -105,6 +125,58 @@ def _is_prose(value: str) -> bool:
 
 def _normalize(value: object) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).casefold())
+
+
+def _quoted_key_name(raw: str) -> str:
+    """The key name as whoever decodes the data reads it.
+
+    A run of Unicode escapes is decoded as UTF-16, so a character outside the basic plane is a pair
+    of escapes; a malformed escape becomes a replacement character, never an error.
+    """
+
+    def decode(escapes: re.Match[str]) -> str:
+        units = b"".join(
+            int(unit, 16).to_bytes(2, "big") for unit in _UNICODE_ESCAPE.findall(escapes.group(0))
+        )
+        return units.decode("utf-16-be", errors="replace")
+
+    return _UNICODE_ESCAPES.sub(decode, raw)
+
+
+def _quoted_value_end(text: str, start: int, level: int) -> int | None:
+    """End of the quoted value at ``start``, or ``None`` when no text, block or list starts there.
+
+    A value that does not close within `_QUOTED_VALUE_SCAN_MAX` characters — the text was cut
+    before the scrub, or it is too long — ends at the end of the text: the value is never sent
+    half-way. The quotes of this level have ``level`` backslashes in front (0 in plain data, 1 when
+    quoted inside a text, 3 one level below): at each level every backslash doubles and one is
+    added, so a delimiter has ``level`` backslashes plus a multiple of that doubling in front.
+    """
+    quote = "\\" * level + '"'
+    in_string = text.startswith(quote, start)
+    if not in_string and _BLOCK_DEPTH.get(text[start : start + 1]) != 1:
+        return None
+    scan_from = start + len(quote) if in_string else start
+    period = 2 * (level + 1)
+    depth = 0
+    run_end = run_length = 0
+    for token in _QUOTED_VALUE_TOKEN.finditer(text, scan_from, scan_from + _QUOTED_VALUE_SCAN_MAX):
+        char = token.group(0)
+        if char[0] == "\\":
+            run_end, run_length = token.end(), len(char)
+            continue
+        if char == '"':
+            backslashes = run_length if run_end == token.start() else 0
+            if backslashes % period == level:
+                in_string = not in_string
+                if not in_string and depth == 0:
+                    return token.end()
+        elif not in_string:
+            # Outside strings the first character read of a block is its opening bracket.
+            depth += _BLOCK_DEPTH[char]
+            if depth == 0:
+                return token.end()
+    return len(text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +209,11 @@ class Scrubber:
 
         After a scheme everything that is not a known sentence word is redacted: the shape of the
         value does not tell a lowercase credential from a common word, and when in doubt it redacts.
+
+        Structured data quoted in the message (`"password": "…"`, also escaped inside another
+        text) runs first, as on the backend: see `_scrub_quoted_values`.
         """
-        cleaned = message.replace("\x00", "")
+        cleaned = self._scrub_quoted_values(message.replace("\x00", ""))
 
         def replace_assignment(match: re.Match[str]) -> str:
             key = match.group(1)
@@ -151,6 +226,44 @@ class Scrubber:
             return f"{scheme}{spacing}{FILTERED}"
 
         return _SCHEME_CREDENTIAL.sub(replace_scheme, _ASSIGNMENT.sub(replace_assignment, cleaned))
+
+    def _scrub_quoted_values(self, text: str) -> str:
+        """Under a sensitive quoted key the value becomes one `"[FILTERED]"` at its quote level.
+
+        The value can be a text, a nested block or a list; numbers, booleans, null and anything
+        not starting with a quote, `{` or `[` stay as they are. A value still open after 65,536
+        characters, or never closed, is redacted to the end of the text. Under a benign key the
+        reading resumes right after the key, so the secrets inside its block fall one by one. The
+        key is sensitive by the shared denylist and by the application's `filter_parameters`,
+        checked on the name with its Unicode escapes decoded.
+        """
+        if '"' not in text:
+            return text
+        parts: list[str] = []
+        position = 0
+        # A message repeats the same keys: each name is decoded and checked once.
+        verdicts: dict[str, bool] = {}
+        for match in _QUOTED_KEY.finditer(text):
+            level = len(match.group(2))
+            opening = match.start() - level
+            if opening < position or not text.startswith("\\" * level, opening):
+                continue
+            raw_name = match.group(1)
+            sensitive = verdicts.get(raw_name)
+            if sensitive is None:
+                sensitive = verdicts[raw_name] = self.is_sensitive_key(_quoted_key_name(raw_name))
+            if not sensitive:
+                continue
+            value_end = _quoted_value_end(text, match.end(), level)
+            if value_end is None:
+                continue
+            quote = "\\" * level + '"'
+            parts.extend((text[position : match.end()], quote, FILTERED, quote))
+            position = value_end
+            if position == len(text):
+                break
+        parts.append(text[position:])
+        return "".join(parts)
 
     def scrub_query_string(self, query: str) -> str:
         pairs: list[str] = []

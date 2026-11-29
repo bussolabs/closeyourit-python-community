@@ -7,7 +7,7 @@ import time
 import pytest
 
 from closeyourit import scrubber as scrubber_module
-from closeyourit.budget import MAX_TEXT_CHARS
+from closeyourit.budget import ELLIPSIS, MAX_TEXT_CHARS, cap_text
 from closeyourit.scrubber import FILTERED, Scrubber
 
 
@@ -350,4 +350,281 @@ def test_scrub_message_runs_without_spaces_in_linear_time(length: int, unit: str
     elapsed = time.perf_counter() - started
 
     assert result == f"password={FILTERED} {run}"
+    assert elapsed < 0.5
+
+
+# CYPY-24 — structured data copied into a message (`{"password":"…"}`) left the application in
+# clear: the assignment rule stops at the quote after the key. The quoted reading is the backend's
+# form 3, and the cases below are the backend's own examples with the backend's expected output.
+def _escape_unicode(text: str, *, backslashes: int = 1, upcase: bool = False) -> str:
+    """Write each character as a Unicode escape, so nothing in the source can be decoded."""
+    escapes = (f"{ord(char):04X}" if upcase else f"{ord(char):04x}" for char in text)
+    return "".join("\\" * backslashes + "u" + hex_code for hex_code in escapes)
+
+
+_LONE_SURROGATE_KEY = _escape_unicode("x").replace("0078", "d800")
+_ESCAPED_TOKEN_KEY = "to" + _escape_unicode("k") + "en"
+_DOUBLE_ESCAPED_PASSWORD_KEY = "pass" + _escape_unicode("w", backslashes=2) + "ord"
+_DOUBLE_ESCAPED_PASSWORD = r"\"" + _DOUBLE_ESCAPED_PASSWORD_KEY + r"\""
+_UPPERCASE_ESCAPED_TOKEN_KEY = _escape_unicode("TOKEN", upcase=True)
+_ESCAPED_USER_KEY = _escape_unicode("user")
+_SCAN_MAX = scrubber_module._QUOTED_VALUE_SCAN_MAX
+
+_BACKEND_QUOTED_EXAMPLES = [
+    (
+        '{"password":"hunter2","user":"mario"}',
+        '{"password":"[FILTERED]","user":"mario"}',
+    ),
+    (
+        '{"token": {"value": "SECRET", "meta": {"exp": 1}}, "user": "mario"}',
+        '{"token": "[FILTERED]", "user": "mario"}',
+    ),
+    (
+        '{"tokens":["T1","T2","T3"],"area":"pay"}',
+        '{"tokens":"[FILTERED]","area":"pay"}',
+    ),
+    (
+        '{"session":{"note":"} ]","id":"SECRET"},"ok":1}',
+        '{"session":"[FILTERED]","ok":1}',
+    ),
+    (
+        r'body="{\"password\":\"hunter2\",\"user\":\"mario\"}"',
+        r'body="{\"password\":\"[FILTERED]\",\"user\":\"mario\"}"',
+    ),
+    (
+        r'{"payload":"{\"token\":{\"v\":\"SE\\\"CRET\"},\"user\":\"mario\"}"}',
+        r'{"payload":"{\"token\":\"[FILTERED]\",\"user\":\"mario\"}"}',
+    ),
+    (
+        '{"' + _ESCAPED_TOKEN_KEY + '":{"value":"SECRET"},"user":"mario"}',
+        '{"' + _ESCAPED_TOKEN_KEY + '":"[FILTERED]","user":"mario"}',
+    ),
+    (
+        'body="{' + _DOUBLE_ESCAPED_PASSWORD + r':{\"v\":\"hunter2\"},\"user\":\"mario\"}"',
+        'body="{' + _DOUBLE_ESCAPED_PASSWORD + r':\"[FILTERED]\",\"user\":\"mario\"}"',
+    ),
+    (
+        '{"' + _UPPERCASE_ESCAPED_TOKEN_KEY + '":"SECRET"}',
+        '{"' + _UPPERCASE_ESCAPED_TOKEN_KEY + '":"[FILTERED]"}',
+    ),
+    (
+        '{"' + _ESCAPED_USER_KEY + '":"mario"}',
+        '{"' + _ESCAPED_USER_KEY + '":"mario"}',
+    ),
+    (
+        '{"' + _LONE_SURROGATE_KEY + 'x":"chiaro","token":"SECRET"}',
+        '{"' + _LONE_SURROGATE_KEY + 'x":"chiaro","token":"[FILTERED]"}',
+    ),
+    (
+        '{"request":{"path":"/pay","api_key":"K","items":[1,2]}}',
+        '{"request":{"path":"/pay","api_key":"[FILTERED]","items":[1,2]}}',
+    ),
+    (
+        '{"pin":1234,"session":null,"token":true}',
+        '{"pin":1234,"session":null,"token":true}',
+    ),
+    (
+        'avvio {"token":{"value":"SEC',
+        'avvio {"token":"[FILTERED]"',
+    ),
+    (
+        '{"password":"hunt',
+        '{"password":"[FILTERED]"',
+    ),
+    (
+        '{"token":{"v":"' + "x" * (_SCAN_MAX + 10) + '"},"user":"mario"}',
+        '{"token":"[FILTERED]"',
+    ),
+    (
+        'città {"token":{"v":"è"}} però',
+        'città {"token":"[FILTERED]"} però',
+    ),
+]
+
+
+@pytest.mark.parametrize(("message", "expected"), _BACKEND_QUOTED_EXAMPLES)
+def test_scrub_message_matches_the_backend_on_quoted_structured_data(
+    message: str, expected: str
+) -> None:
+    """Same output as the backend, character for character, on the backend's own examples."""
+    assert Scrubber().scrub_message(message) == expected
+
+
+# The backend's rule as it is written, ported line by line: its key regex with the leading `(\\*)`
+# and its value reading character by character. It is the oracle for the linear reading.
+_BACKEND_QUOTED_KEY = re.compile(r'(\\*)"((?:[\w.\-]|\\+u[0-9a-fA-F]{4})+)\1"(\s*:\s*)', re.ASCII)
+_BACKEND_BLOCK_DEPTH = {"{": 1, "[": 1, "}": -1, "]": -1}
+
+
+def _backend_quoted_value_end(text: str, start: int, level: int) -> int | None:
+    quote = "\\" * level + '"'
+    in_string = text.startswith(quote, start)
+    if not in_string and _BACKEND_BLOCK_DEPTH.get(text[start : start + 1]) != 1:
+        return None
+    scan_from = start + len(quote) if in_string else start
+    period = 2 * (level + 1)
+    depth = backslashes = 0
+    scan_end = min(len(text), scan_from + scrubber_module._QUOTED_VALUE_SCAN_MAX)
+    for index in range(scan_from, scan_end):
+        char = text[index]
+        if char == "\\":
+            backslashes += 1
+            continue
+        if char == '"' and backslashes % period == level:
+            in_string = not in_string
+            if not in_string and depth == 0:
+                return index + 1
+        elif not in_string:
+            depth += _BACKEND_BLOCK_DEPTH.get(char, 0)
+            if depth == 0:
+                return index + 1
+        backslashes = 0
+    return len(text)
+
+
+def _backend_scrub_quoted_values(scrubber: Scrubber, text: str) -> str:
+    parts: list[str] = []
+    position = 0
+    while (match := _BACKEND_QUOTED_KEY.search(text, position)) is not None:
+        parts.append(text[position : match.end()])
+        position = match.end()
+        if not scrubber.is_sensitive_key(scrubber_module._quoted_key_name(match.group(2))):
+            continue
+        level = len(match.group(1))
+        value_end = _backend_quoted_value_end(text, position, level)
+        if value_end is None:
+            continue
+        quote = "\\" * level + '"'
+        parts.append(f"{quote}{FILTERED}{quote}")
+        position = value_end
+    parts.append(text[position:])
+    return "".join(parts)
+
+
+_QUOTED_PIECES = (
+    *'"\\:{}[], ',
+    "x",
+    "1",
+    "null",
+    "è",
+    '\\"',
+    '\\\\\\"',
+    '"token":',
+    '"user": ',
+    '"password" : ',
+    '"to\\u006ben":',
+    '"customer.reference":',
+    '"è":',
+    '\\"token\\":',
+    '\\"user\\":',
+    '\\\\\\"api_key\\\\\\":',
+    '\\"\\\\u0070ass\\":',
+    '"x"',
+    '\\"x\\"',
+    '\\\\\\"x\\\\\\"',
+)
+
+
+@pytest.mark.parametrize("scan_max", [16, 64 * 1024])
+@pytest.mark.parametrize("filters", [(), _CUSTOM_FILTERS], ids=["default", "custom"])
+def test_quoted_reading_matches_the_backend_rule_on_random_messages(
+    scan_max: int, filters: tuple[str | re.Pattern[str], ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The linear reading finds the same keys and values as the backend's rule, cap included."""
+    monkeypatch.setattr(scrubber_module, "_QUOTED_VALUE_SCAN_MAX", scan_max)
+    scrubber = Scrubber(filter_parameters=filters)
+    generator = random.Random(24)
+    redacted = 0
+
+    for _ in range(4_000):
+        message = "".join(generator.choices(_QUOTED_PIECES, k=generator.randint(0, 40)))
+        result = scrubber._scrub_quoted_values(message)
+        assert result == _backend_scrub_quoted_values(scrubber, message), message
+        redacted += FILTERED in result
+
+    assert redacted > 100
+
+
+@pytest.mark.parametrize(
+    ("message", "secret"),
+    [
+        ('{"user":"mario","password":"hunter2"}', "hunter2"),
+        ('{"auth": {"Access-Token": "tk_live_42"}}', "tk_live_42"),
+        (r'payload="{\"client_secret\":\"s3cr3t\"}"', "s3cr3t"),
+        (r'"{\\\"api_key\\\":\\\"k-123\\\"}"', "k-123"),
+        ('{"card_numbers": ["4242424242424242"]}', "4242424242424242"),
+    ],
+)
+def test_scrub_message_hides_values_under_quoted_sensitive_keys(message: str, secret: str) -> None:
+    """Plain, nested and doubly escaped quoted data: the value is not in the scrubbed text."""
+    result = Scrubber().scrub_message(message)
+
+    assert secret not in result
+    assert FILTERED in result
+
+
+def test_scrub_message_keeps_application_filters_on_quoted_keys() -> None:
+    """The application's `filter_parameters` hide quoted keys too, escaped names included."""
+    message = (
+        '{"customer.reference":"4242","x-tenant-' + _escape_unicode("k") + 'ey":{"v":"abc"},'
+        '"private.note":["a"],"public":"kept"}'
+    )
+
+    assert Scrubber(filter_parameters=_CUSTOM_FILTERS).scrub_message(message) == (
+        '{"customer.reference":"[FILTERED]","x-tenant-' + _escape_unicode("k") + 'ey":"[FILTERED]",'
+        '"private.note":"[FILTERED]","public":"kept"}'
+    )
+    assert Scrubber().scrub_message(message) == message
+
+
+def test_scrub_message_reads_a_quoted_value_up_to_the_scan_limit() -> None:
+    """A value closed within 65,536 characters ends at its quote; one more and it is open."""
+    closed = '{"token":"' + "x" * (_SCAN_MAX - 1) + '","user":"mario"}'
+    open_value = '{"token":"' + "x" * _SCAN_MAX + '","user":"mario"}'
+
+    assert _SCAN_MAX == 65_536
+    assert Scrubber().scrub_message(closed) == '{"token":"[FILTERED]","user":"mario"}'
+    assert Scrubber().scrub_message(open_value) == '{"token":"[FILTERED]"'
+
+
+def test_scrub_message_hides_a_password_cut_by_the_text_cap() -> None:
+    """A message cut inside a quoted password hides everything from the value onwards."""
+    message = 'login failed {"user":"mario","password":"' + "hunter2" * MAX_TEXT_CHARS
+    capped = cap_text(message)
+
+    assert capped.endswith(ELLIPSIS)
+    assert Scrubber().scrub_message(capped) == (
+        'login failed {"user":"mario","password":"[FILTERED]"'
+    )
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "\\",
+        '"',
+        '\\"',
+        '"\\',
+        '"a\\',
+        '"a\\u',
+        '"a":',
+        '"token":',
+        '"token":"',
+        '"token":{',
+        '"token":[',
+        '"token":"x",',
+        '\\"token\\":\\"',
+        '\\\\\\"token\\":',
+        '{"user":{"token":"\\',
+    ],
+)
+def test_scrub_message_runs_on_backslashes_and_quotes_in_linear_time(unit: str) -> None:
+    """A message of backslashes and quotes up to the text cap is scrubbed within half a second."""
+    message = (unit * (MAX_TEXT_CHARS // len(unit) + 1))[:MAX_TEXT_CHARS]
+    scrubber = Scrubber(filter_parameters=_CUSTOM_FILTERS)
+
+    started = time.perf_counter()
+    scrubber.scrub_message(message)
+    elapsed = time.perf_counter() - started
+
     assert elapsed < 0.5

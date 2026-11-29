@@ -324,6 +324,16 @@ def test_message_and_exception_events_never_carry_the_value_after_bearer() -> No
     assert value.startswith("401 on /orders with")
 
 
+def test_exception_event_hides_a_password_quoted_in_structured_data() -> None:
+    """CYPY-24. A request body copied into an error does not carry its password to the wire."""
+    error = ValueError('signup rejected: {"user": "mario", "password": "hunter2"}')
+
+    payload = builder().exception(error, handled=True)
+
+    value = payload["exception"]["values"][0]["value"]  # type: ignore[index]
+    assert value == 'signup rejected: {"user": "mario", "password": "[FILTERED]"}'
+
+
 def test_query_metrics_preserve_configured_release_and_omit_absent_release() -> None:
     configured = builder(Configuration(environment="production", release="app-1.2.3"))
     for payload in (
