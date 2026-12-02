@@ -29,7 +29,7 @@ from closeyourit import (
     UrllibHttpRequester,
     budget,
 )
-from closeyourit.transport import _in_multiprocessing_child
+from closeyourit.transport import Channel, _in_multiprocessing_child
 
 if TYPE_CHECKING:
     from multiprocessing.context import ForkContext, ForkServerContext, SpawnContext
@@ -83,6 +83,37 @@ class BlockingRequester:
         self.entered.set()
         assert self.release.wait(2)
         return HttpResponse(202)
+
+
+class ChannelRequester:
+    """Answer per channel, so the log lane and the event lane can be scripted independently."""
+
+    def __init__(self, responses: Mapping[str, HttpResponse]) -> None:
+        self.responses = dict(responses)
+        self.calls: list[tuple[str, bytes]] = []
+        self.lock = threading.Lock()
+
+    def send(
+        self, url: str, body: bytes, headers: Mapping[str, str], timeout: float
+    ) -> HttpResponse:
+        del headers, timeout
+        channel = url.rsplit("/", 1)[-1]
+        with self.lock:
+            self.calls.append((channel, body))
+        return self.responses[channel]
+
+    def bodies(self, channel: str) -> list[bytes]:
+        with self.lock:
+            return [body for name, body in self.calls if name == channel]
+
+
+def wait_until(predicate: Callable[[], bool], timeout: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
 
 
 class SimulatedClock:
@@ -345,6 +376,7 @@ def test_network_failure_and_timeout_are_retried_then_diagnosed() -> None:
 _EVENTS_PATH = "/api/v1/projects/12345678-1234-1234-1234-123456789abc/events"
 
 
+@pytest.mark.parametrize("channel", ["events", "logs"])
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 @pytest.mark.parametrize("mixed_chain", [False, True])
 @pytest.mark.parametrize(
@@ -370,7 +402,7 @@ _EVENTS_PATH = "/api/v1/projects/12345678-1234-1234-1234-123456789abc/events"
     ],
 )
 def test_unsafe_redirect_is_terminal_without_disclosing_data(
-    status: int, mixed_chain: bool, target: str, caplog: pytest.LogCaptureFixture
+    channel: Channel, status: int, mixed_chain: bool, target: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     outcomes = [HttpResponse(status, headers={"Location": target}), HttpResponse(202)]
     if mixed_chain:
@@ -381,10 +413,12 @@ def test_unsafe_redirect_is_terminal_without_disclosing_data(
         valid_configuration(), requester=requester, max_retries=3, sleep=delays.append
     )
     with caplog.at_level(logging.WARNING, logger="closeyourit"):
-        assert transport.enqueue("events", {"message": "private payload"})
+        assert transport.enqueue(channel, {"message": "private payload"})
         assert transport.flush(1)
     assert len(requester.calls) == 1 + int(mixed_chain)
-    assert all(call[1] == b'{"message":"private payload"}' for call in requester.calls)
+    payload = {"message": "private payload"}
+    expected_body = budget.encode([payload] if channel == "logs" else payload)
+    assert all(call[1] == expected_body for call in requester.calls)
     assert all(call[2]["Authorization"] == "Bearer cyi_test_token" for call in requester.calls)
     assert transport.stats.enqueued == transport.stats.failed == 1
     assert transport.stats.sent == transport.stats.retried == transport.stats.pending == 0
@@ -741,6 +775,94 @@ def test_terminal_delivery_failure_logs_a_warning_with_the_last_failure(
     transport.close()
 
 
+def test_rate_limited_logs_never_drop_or_delay_a_following_error() -> None:
+    requester = ChannelRequester(
+        {
+            "logs": HttpResponse(429, headers={"Retry-After": "30"}),
+            "events": HttpResponse(202),
+        }
+    )
+    waiting = threading.Event()
+    release = threading.Event()
+    delays: list[float] = []
+
+    def blocking_sleep(delay: float) -> None:
+        delays.append(delay)
+        waiting.set()
+        assert release.wait(5)
+
+    transport = Transport(valid_configuration(), requester=requester, sleep=blocking_sleep)
+
+    for index in range(150):
+        assert transport.enqueue("logs", {"message": "warning", "n": index}) is True
+    assert waiting.wait(1)
+    assert transport.enqueue("events", {"message": "boom"}) is True
+
+    # The error is delivered while the log lane is still honouring Retry-After.
+    assert wait_until(lambda: transport.stats.sent == 1)
+    assert not release.is_set()
+    assert delays == [30.0]
+    assert transport.stats.dropped == 0
+
+    release.set()
+    assert transport.flush(5) is True
+
+    log_bodies = requester.bodies("logs")
+    batches = [json.loads(body) for body in log_bodies]
+    assert all(isinstance(batch, list) and 1 <= len(batch) <= 100 for batch in batches)
+    # Each batch is retried with the very same body: one first attempt and two retries.
+    assert len(log_bodies) % 3 == 0
+    for start in range(0, len(log_bodies), 3):
+        assert log_bodies[start] == log_bodies[start + 1] == log_bodies[start + 2]
+    first_attempts = batches[::3]
+    assert [item["n"] for batch in first_attempts for item in batch] == list(range(150))
+    snapshot = transport.stats
+    assert snapshot.enqueued == 151
+    assert snapshot.sent == 1
+    assert snapshot.failed == 150
+    assert snapshot.retried == 2 * len(first_attempts)
+    assert snapshot.last_failure == "http_429"
+    assert transport.close(1) is True
+
+
+def test_waiting_logs_leave_in_batches_of_at_most_one_hundred(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for index in range(250):
+            assert transport.enqueue("logs", {"n": index}) is True
+    assert transport.stats.pending == 250
+
+    assert transport.close(2) is True
+
+    batches = [json.loads(body) for body in requester.bodies("logs")]
+    assert [len(batch) for batch in batches] == [100, 100, 50]
+    assert [item["n"] for batch in batches for item in batch] == list(range(250))
+    snapshot = transport.stats
+    assert snapshot.enqueued == 250
+    assert snapshot.sent == 250
+    assert snapshot.failed == 0
+    assert snapshot.pending == 0
+
+
+def test_a_single_log_leaves_at_once_as_a_batch_of_one() -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202)})
+    delays: list[float] = []
+    transport = Transport(valid_configuration(), requester=requester, sleep=delays.append)
+
+    assert transport.enqueue("logs", {"message": "only"}) is True
+    assert transport.flush(1) is True
+
+    assert [json.loads(body) for body in requester.bodies("logs")] == [[{"message": "only"}]]
+    assert delays == []
+    assert transport.stats.sent == 1
+    transport.close()
+
+
 def sized_payload(size: int) -> dict[str, object]:
     payload: dict[str, object] = {"event_id": "e1", "level": "info", "message": ""}
     payload["message"] = "x" * (size - len(budget.encode(payload)))
@@ -748,37 +870,258 @@ def sized_payload(size: int) -> dict[str, object]:
     return payload
 
 
-@pytest.mark.parametrize("size", [budget.MAX_PAYLOAD_BYTES - 1, budget.MAX_PAYLOAD_BYTES])
-def test_a_payload_up_to_the_limit_is_sent_unchanged(size: int) -> None:
+@pytest.mark.parametrize("channel", ["events", "logs"])
+@pytest.mark.parametrize("offset", [1, 0])
+def test_a_payload_up_to_the_limit_is_sent_unchanged(channel: Channel, offset: int) -> None:
     requester = ScriptedRequester(HttpResponse(202))
     transport = Transport(valid_configuration(), requester=requester)
-    payload = sized_payload(size)
+    payload = sized_payload(budget.MAX_PAYLOAD_BYTES - offset - (2 if channel == "logs" else 0))
 
-    assert transport.enqueue("logs", payload) is True
+    assert transport.enqueue(channel, payload) is True
     assert transport.flush(1)
 
-    assert requester.calls[0][1] == budget.encode(payload)
-    assert "truncated" not in json.loads(requester.calls[0][1])
+    expected = [payload] if channel == "logs" else payload
+    assert requester.calls[0][1] == budget.encode(expected)
+    sent = json.loads(requester.calls[0][1])
+    if channel == "logs":
+        sent = sent[0]
+    assert "truncated" not in sent
     transport.close()
 
 
-def test_a_payload_one_byte_over_the_limit_is_shrunk_marked_and_sent() -> None:
+@pytest.mark.parametrize("channel", ["events", "logs"])
+def test_a_payload_one_byte_over_the_limit_is_shrunk_marked_and_sent(channel: Channel) -> None:
     requester = ScriptedRequester(HttpResponse(202))
     transport = Transport(valid_configuration(), requester=requester)
-    payload = sized_payload(budget.MAX_PAYLOAD_BYTES + 1)
+    payload = sized_payload(budget.MAX_PAYLOAD_BYTES + 1 - (2 if channel == "logs" else 0))
     original = dict(payload)
 
-    assert transport.enqueue("logs", payload) is True
+    assert transport.enqueue(channel, payload) is True
     assert transport.flush(1)
 
     body = requester.calls[0][1]
     assert len(body) <= budget.MAX_PAYLOAD_BYTES
     sent = json.loads(body)
+    if channel == "logs":
+        sent = sent[0]
     assert sent["truncated"] is True
     assert sent["event_id"] == "e1"
     assert payload == original
     assert transport.stats.sent == 1
     transport.close()
+
+
+@pytest.mark.parametrize("status", [202, 400])
+def test_log_batches_respect_the_byte_budget_and_count_each_log(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(status)})
+    transport = Transport(valid_configuration(), requester=requester)
+    payload = sized_payload(budget.MAX_PAYLOAD_BYTES // 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for _ in range(3):
+            assert transport.enqueue("logs", payload)
+    assert transport.close(2)
+    bodies = requester.bodies("logs")
+    assert len(bodies) == 3
+    assert all(len(body) <= budget.MAX_PAYLOAD_BYTES for body in bodies)
+    assert [json.loads(body) for body in bodies] == [[payload]] * 3
+    assert transport.stats.sent == (3 if status == 202 else 0)
+    assert transport.stats.failed == (3 if status == 400 else 0)
+    assert transport.stats.pending == 0
+
+
+def test_full_log_queue_drops_only_the_new_log_while_errors_keep_entering(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202), "events": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester, max_log_queue=2)
+
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING, logger="closeyourit"):
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        assert transport.enqueue("logs", {"n": 0}) is True  # X-1
+        assert transport.enqueue("logs", {"n": 1}) is True  # X
+        assert transport.enqueue("logs", {"n": 2}) is False  # X+1
+        assert transport.enqueue("events", {"message": "boom"}) is True
+
+    messages = [record.getMessage() for record in caplog.records if record.name == "closeyourit"]
+    assert len(messages) == 1
+    assert "dropped 1 event(s), latest reason log_queue_full" in messages[0]
+    snapshot = transport.stats
+    assert snapshot.enqueued == 3
+    assert snapshot.dropped == 1
+    assert snapshot.queue_size == 3
+
+    assert transport.close(2) is True
+    assert [json.loads(body) for body in requester.bodies("logs")] == [[{"n": 0}, {"n": 1}]]
+    assert [json.loads(body) for body in requester.bodies("events")] == [{"message": "boom"}]
+    assert transport.stats.sent == 3
+
+
+def test_close_ships_the_last_partial_log_batch_within_the_shutdown_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for index in range(7):
+            assert transport.enqueue("logs", {"n": index}) is True
+
+    assert transport.close(1) is True
+
+    assert [len(json.loads(body)) for body in requester.bodies("logs")] == [7]
+    snapshot = transport.stats
+    assert snapshot.sent == 7
+    assert snapshot.pending == 0
+    assert snapshot.worker_alive is False
+    assert transport.enqueue("logs", {"n": 7}) is False
+
+
+def test_exit_hook_drains_both_lanes_and_stops_both_workers() -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202), "events": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester)
+
+    assert transport.enqueue("logs", {"message": "log"}) is True
+    assert transport.enqueue("events", {"message": "error"}) is True
+    transport._exit_close()
+
+    snapshot = transport.stats
+    assert snapshot.sent == 2
+    assert snapshot.pending == 0
+    assert snapshot.closed is True
+    assert snapshot.worker_alive is False
+
+
+def test_fork_child_starts_with_an_empty_log_queue_and_ships_only_its_own_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester)
+    parent_pid = transport.stats.pid
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for index in range(3):
+            assert transport.enqueue("logs", {"origin": "parent", "n": index}) is True
+    assert transport.stats.pending == 3
+
+    monkeypatch.setattr("closeyourit.transport.os.getpid", lambda: parent_pid + 1)
+
+    inherited = transport.stats
+    assert inherited.pid == parent_pid + 1
+    assert inherited.pending == 0
+    assert inherited.queue_size == 0
+    assert inherited.enqueued == 0
+    assert transport.enqueue("logs", {"origin": "child"}) is True
+    assert transport.close(1) is True
+
+    assert [json.loads(body) for body in requester.bodies("logs")] == [[{"origin": "child"}]]
+    assert transport.stats.sent == 1
+
+
+def test_after_fork_child_resets_both_lanes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202), "events": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        assert transport.enqueue("logs", {"origin": "parent"}) is True
+        assert transport.enqueue("events", {"origin": "parent"}) is True
+
+    transport._after_fork_child()
+
+    snapshot = transport.stats
+    assert snapshot.pending == 0
+    assert snapshot.queue_size == 0
+    assert snapshot.worker_alive is False
+    assert transport.close(1) is True
+    assert requester.calls == []
+
+
+def test_a_rejected_log_batch_counts_every_log_as_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(400, body=b'{"error":{"code":"R400-X"}}')})
+    transport = Transport(valid_configuration(), requester=requester)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for index in range(5):
+            assert transport.enqueue("logs", {"n": index}) is True
+
+    with caplog.at_level(logging.WARNING, logger="closeyourit"):
+        assert transport.close(1) is True
+
+    assert len(requester.bodies("logs")) == 1
+    snapshot = transport.stats
+    assert snapshot.enqueued == 5
+    assert snapshot.sent == 0
+    assert snapshot.failed == 5
+    assert snapshot.retried == 0
+    assert snapshot.last_failure == "http_400:R400-X"
+    messages = [record.getMessage() for record in caplog.records if record.name == "closeyourit"]
+    assert len(messages) == 1
+    assert "failed 5 event(s)" in messages[0]
+
+
+def test_failed_batches_crossing_the_log_interval_still_emit_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(400)})
+    transport = Transport(
+        valid_configuration(), requester=requester, log_batch_size=4, loss_log_interval=10
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for index in range(12):
+            assert transport.enqueue("logs", {"n": index}) is True
+
+    with caplog.at_level(logging.WARNING, logger="closeyourit"):
+        assert transport.close(1) is True
+
+    messages = [record.getMessage() for record in caplog.records if record.name == "closeyourit"]
+    assert len(messages) == 2
+    assert "failed 4 event(s)" in messages[0]
+    assert "failed 12 event(s)" in messages[1]
+    assert transport.stats.failed == 12
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [(-5, 1), (0, 1), (1, 1), (100, 100), (1000, 1000), (1001, 1000)],
+)
+def test_log_batch_size_stays_within_the_ingest_limit(configured: int, expected: int) -> None:
+    transport = Transport(
+        valid_configuration(), requester=ChannelRequester({}), log_batch_size=configured
+    )
+
+    assert transport._logs.batch_size == expected
+    assert transport.close() is True
+
+
+def test_configured_log_batch_size_splits_waiting_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requester = ChannelRequester({"logs": HttpResponse(202)})
+    transport = Transport(valid_configuration(), requester=requester, log_batch_size=2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_start_lane", lambda lane: None)
+        for index in range(5):
+            assert transport.enqueue("logs", {"n": index}) is True
+
+    assert transport.close(1) is True
+    assert [len(json.loads(body)) for body in requester.bodies("logs")] == [2, 2, 1]
+    assert transport.stats.sent == 5
 
 
 def test_a_payload_that_cannot_fit_is_dropped_with_an_explicit_reason(
@@ -830,9 +1173,13 @@ def test_a_log_with_megabytes_of_attributes_arrives_with_level_and_message() -> 
     assert client.log("export done", level="warning", dump="d" * (3 * 1024 * 1024)) is not None
     assert client.flush(2)
 
+    # Logs travel as a batch: the single shortened log is the only entry of the array.
     body = requester.calls[0][1]
     assert len(body) <= budget.MAX_PAYLOAD_BYTES
-    sent = json.loads(body)
+    batch = json.loads(body)
+    assert isinstance(batch, list)
+    assert len(batch) == 1
+    sent = batch[0]
     assert "attributes" not in sent
     assert sent["level"] == "warning"
     assert sent["message"] == "export done"
@@ -933,7 +1280,7 @@ def test_child_finalizer_and_atexit_share_one_deadline_and_send_once(
     assert transport._process_finalizer is None
     assert transport._atexit_registered is False
     requester.release.set()
-    worker = transport._worker
+    worker = transport._events.worker
     assert worker is not None
     worker.join(1)
     assert not worker.is_alive()

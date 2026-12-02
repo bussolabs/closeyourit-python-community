@@ -4,6 +4,12 @@ Tutte le modifiche rilevanti dello SDK saranno documentate in questo file.
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-11-30
+
+### Changed
+
+- **Log su una strada propria, spediti a gruppi.** I log hanno una coda da 1000 posti e un invio dedicato, separati da errori e metriche, e partono a gruppi fino a 100 per richiesta. Un rallentamento chiesto dal server sui log non blocca più gli errori. Con la coda dei log piena si scarta solo il log nuovo, con motivo `log_queue_full`. (CYPY-19)
+
 ## [0.4.10] - 2026-11-29
 
 ### Fixed

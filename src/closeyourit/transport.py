@@ -33,6 +33,7 @@ _CHANNELS = frozenset({"events", "logs", "metrics", "usages"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _RETRY_STATUSES = frozenset({408, 425, 429})
 _DEFAULT_LOSS_LOG_INTERVAL = 100
+_MAX_LOG_BATCH = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +117,19 @@ class _Envelope:
     body: bytes
 
 
+@dataclass(slots=True)
+class _Lane:
+    """One bounded queue served by its own worker, so a slow lane never stalls another."""
+
+    thread_name: str
+    items: queue.Queue[_Envelope]
+    batch_size: int
+    batched: bool
+    drop_reason: str
+    worker: threading.Thread | None = None
+    pending: int = 0
+
+
 class _RedirectRejected(Exception):
     """An unsafe redirect is terminal and carries no destination or payload data."""
 
@@ -169,6 +183,8 @@ class Transport:
         *,
         requester: HttpRequester | None = None,
         max_queue: int = 100,
+        max_log_queue: int = 1000,
+        log_batch_size: int = 100,
         request_timeout: float = 3.0,
         max_retries: int = 2,
         max_redirects: int = 2,
@@ -184,6 +200,8 @@ class Transport:
         self.configuration = configuration
         self._requester = requester or UrllibHttpRequester()
         self._max_queue = max(1, int(max_queue))
+        self._max_log_queue = max(1, int(max_log_queue))
+        self._log_batch_size = min(_MAX_LOG_BATCH, max(1, int(log_batch_size)))
         self._request_timeout = max(0.001, float(request_timeout))
         self._max_retries = max(0, int(max_retries))
         self._max_redirects = max(0, int(max_redirects))
@@ -200,9 +218,23 @@ class Transport:
         _register_for_fork(self)
 
     def _initialize_process_state(self) -> None:
-        self._queue: queue.Queue[_Envelope] = queue.Queue(maxsize=self._max_queue)
+        # Logs travel on their own lane: a burst of logs or a rate-limit wait on them can
+        # neither fill the queue errors and metrics use nor delay their delivery.
+        self._events = _Lane(
+            thread_name="closeyourit-transport",
+            items=queue.Queue(maxsize=self._max_queue),
+            batch_size=1,
+            batched=False,
+            drop_reason="queue_full",
+        )
+        self._logs = _Lane(
+            thread_name="closeyourit-transport-logs",
+            items=queue.Queue(maxsize=self._max_log_queue),
+            batch_size=self._log_batch_size,
+            batched=True,
+            drop_reason="log_queue_full",
+        )
         self._condition = threading.Condition()
-        self._worker: threading.Thread | None = None
         self._closed = False
         self._atexit_registered = False
         self._process_finalizer: Finalize[None] | None = None
@@ -212,7 +244,6 @@ class Transport:
         self._sent = 0
         self._failed = 0
         self._retried = 0
-        self._pending = 0
         self._last_failure: str | None = None
 
     def enqueue(self, channel: Channel, payload: EventPayload) -> bool:
@@ -231,7 +262,8 @@ class Transport:
             return False
         # Measured after `before_send`, so whatever the application added counts too. A 413 is
         # never retried: an oversized body sent as is would be lost on the server side anyway.
-        body = budget.fit(channel, encoded)
+        limit = budget.MAX_PAYLOAD_BYTES - (2 if channel == "logs" else 0)
+        body = budget.fit(channel, encoded, limit=limit)
         if body is None:
             logger.warning(
                 "closeyourit dropped a %d-byte %s payload: without its optional parts it still "
@@ -243,29 +275,30 @@ class Transport:
             self._record_drop("payload_too_large")
             return False
 
+        lane = self._logs if channel == "logs" else self._events
         with self._condition:
             if self._closed:
                 reason: str | None = "closed"
             else:
                 try:
-                    self._queue.put_nowait(_Envelope(channel=channel, body=body))
+                    lane.items.put_nowait(_Envelope(channel=channel, body=body))
                 except queue.Full:
-                    reason = "queue_full"
+                    reason = lane.drop_reason
                 else:
                     self._enqueued += 1
-                    self._pending += 1
+                    lane.pending += 1
                     reason = None
         if reason is not None:
             self._record_drop(reason)
             return False
-        self._start_worker()
+        self._start_lane(lane)
         return True
 
     @property
     def stats(self) -> TransportStats:
         self._ensure_process()
         with self._condition:
-            worker = self._worker
+            lanes = (self._events, self._logs)
             return TransportStats(
                 enqueued=self._enqueued,
                 dropped=self._dropped,
@@ -273,12 +306,18 @@ class Transport:
                 failed=self._failed,
                 retried=self._retried,
                 pending=self._pending,
-                queue_size=self._queue.qsize(),
-                worker_alive=worker is not None and worker.is_alive(),
+                queue_size=sum(lane.items.qsize() for lane in lanes),
+                worker_alive=any(
+                    lane.worker is not None and lane.worker.is_alive() for lane in lanes
+                ),
                 closed=self._closed,
                 pid=self._pid,
                 last_failure=self._last_failure,
             )
+
+    @property
+    def _pending(self) -> int:
+        return self._events.pending + self._logs.pending
 
     def flush(self, timeout: float | None = None) -> bool:
         """Wait until every accepted event reaches a terminal state."""
@@ -294,23 +333,26 @@ class Transport:
             return True
 
     def close(self, timeout: float | None = None) -> bool:
-        """Stop acceptance, drain pending events and terminate the worker idempotently."""
+        """Stop acceptance, drain both lanes and terminate their workers idempotently."""
         return self._close(timeout, allow_start=True)
 
     def _close(self, timeout: float | None, *, allow_start: bool) -> bool:
         self._ensure_process()
         duration = self._shutdown_timeout if timeout is None else max(0.0, float(timeout))
         deadline = self._monotonic() + duration
+        lanes = (self._events, self._logs)
         with self._condition:
             self._closed = True
-            pending = self._pending
-        if pending and allow_start:
-            self._start_worker()
+        if allow_start:
+            for lane in lanes:
+                self._start_lane(lane)
         drained = self.flush(max(0.0, deadline - self._monotonic()))
-        worker = self._worker
-        if worker is not None and worker is not threading.current_thread():
-            worker.join(max(0.0, deadline - self._monotonic()))
-        stopped = worker is None or not worker.is_alive()
+        stopped = True
+        for lane in lanes:
+            worker = lane.worker
+            if worker is not None and worker is not threading.current_thread():
+                worker.join(max(0.0, deadline - self._monotonic()))
+            stopped = stopped and (worker is None or not worker.is_alive())
         if self._atexit_registered:
             atexit.unregister(self._exit_close)
             self._atexit_registered = False
@@ -326,26 +368,31 @@ class Transport:
             dropped = self._dropped
         self._log_loss("dropped", dropped, reason)
 
-    def _log_loss(self, kind: str, count: int, reason: str) -> None:
+    def _log_loss(self, kind: str, count: int, reason: str, *, previous: int | None = None) -> None:
         # First loss breaks the silence; then one line every interval keeps a busy log readable
         # while still carrying the running total. Emitted outside the lock so a consumer handler
         # can never deadlock the transport, and on the "closeyourit" logger the SDK filters out.
-        if count == 1 or count % self._loss_log_interval == 0:
+        # A failed log batch moves the total by more than one, so compare against the previous
+        # total instead of testing the new value alone.
+        before = count - 1 if previous is None else previous
+        interval = self._loss_log_interval
+        if before < 1 <= count or count // interval > before // interval:
             logger.warning("closeyourit %s %d event(s), latest reason %s", kind, count, reason)
 
-    def _start_worker(self) -> None:
+    def _start_lane(self, lane: _Lane) -> None:
         with self._condition:
-            worker = self._worker
+            worker = lane.worker
             if worker is not None and worker.is_alive():
                 return
-            if self._pending == 0:
+            if lane.pending == 0:
                 return
             worker = threading.Thread(
                 target=self._run,
-                name="closeyourit-transport",
+                args=(lane,),
+                name=lane.thread_name,
                 daemon=True,
             )
-            self._worker = worker
+            lane.worker = worker
             if not self._atexit_registered:
                 atexit.register(self._exit_close)
                 self._atexit_registered = True
@@ -353,29 +400,58 @@ class Transport:
                 self._process_finalizer = _register_process_finalizer(self._exit_close)
             worker.start()
 
-    def _run(self) -> None:
+    def _run(self, lane: _Lane) -> None:
         while True:
             with self._condition:
-                if self._closed and self._pending == 0:
+                if self._closed and lane.pending == 0:
                     return
             try:
-                envelope = self._queue.get(timeout=0.05)
+                envelopes = [lane.items.get(timeout=0.05)]
             except queue.Empty:
                 continue
+            # Ship whatever is already waiting, up to the batch size, without waiting for more.
+            while len(envelopes) < lane.batch_size:
+                try:
+                    envelopes.append(lane.items.get_nowait())
+                except queue.Empty:
+                    break
             try:
-                self._deliver(envelope)
+                self._deliver(envelopes, batched=lane.batched)
             finally:
-                self._queue.task_done()
+                for _envelope in envelopes:
+                    lane.items.task_done()
                 with self._condition:
-                    self._pending -= 1
+                    lane.pending -= len(envelopes)
                     self._condition.notify_all()
 
-    def _deliver(self, envelope: _Envelope) -> None:
-        url = self._channel_url(envelope.channel)
+    def _deliver(self, envelopes: list[_Envelope], *, batched: bool) -> None:
+        # A group must respect the byte budget too, including JSON array punctuation.
+        group: list[_Envelope] = []
+        size = 2
+        for envelope in envelopes:
+            added = len(envelope.body) + bool(group)
+            if batched and group and size + added > budget.MAX_PAYLOAD_BYTES:
+                self._deliver_batch(group, batched=True)
+                group = []
+                size = 2
+                added = len(envelope.body)
+            group.append(envelope)
+            size += added
+        self._deliver_batch(group, batched=batched)
+
+    def _deliver_batch(self, envelopes: list[_Envelope], *, batched: bool) -> None:
+        url = self._channel_url(envelopes[0].channel)
+        count = len(envelopes)
+        # Every body is already a serialized JSON object, so joining them yields a valid array.
+        body = (
+            b"[" + b",".join(envelope.body for envelope in envelopes) + b"]"
+            if batched
+            else envelopes[0].body
+        )
         last_failure = "unknown"
         for attempt in range(self._max_retries + 1):
             try:
-                response = self._post_with_redirects(url, envelope.body)
+                response = self._post_with_redirects(url, body)
             except _RedirectRejected:
                 logger.warning("closeyourit redirect rejected: invalid or different origin")
                 last_failure = "redirect_rejected"
@@ -388,7 +464,7 @@ class Transport:
                 assert response is not None
                 if 200 <= response.status < 300:
                     with self._condition:
-                        self._sent += 1
+                        self._sent += count
                     return
                 last_failure = self._failure_from_response(response)
                 retryable = response.status in _RETRY_STATUSES or response.status >= 500
@@ -402,10 +478,11 @@ class Transport:
                 self._sleep(delay)
 
         with self._condition:
-            self._failed += 1
+            previous = self._failed
+            self._failed += count
             self._last_failure = last_failure
             failed = self._failed
-        self._log_loss("failed", failed, last_failure)
+        self._log_loss("failed", failed, last_failure, previous=previous)
 
     def _post_with_redirects(self, origin_url: str, body: bytes) -> HttpResponse:
         current_url = origin_url
@@ -526,9 +603,9 @@ class Transport:
 
     def _exit_close(self) -> None:
         # Python 3.12+ rejects starting threads during interpreter shutdown. Every accepted
-        # envelope already has a worker, so the exit hook only drains an existing one. The atexit
-        # hook and the multiprocessing finalizer share one deadline: a process never waits more
-        # than shutdown_timeout in total, even if both run.
+        # envelope already has a worker on its lane; the exit hook drains existing workers.
+        # The atexit hook and the multiprocessing finalizer share one deadline: a process never
+        # waits more than shutdown_timeout in total, even if both run.
         if self._exit_deadline is None:
             self._exit_deadline = self._monotonic() + self._shutdown_timeout
         self._close(max(0.0, self._exit_deadline - self._monotonic()), allow_start=False)
